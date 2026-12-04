@@ -28,8 +28,12 @@ export function buildErrorBody(statusCode, message) {
  * @returns {Response} HTTP Response object
  */
 export function errorResponse(statusCode, message, extraHeaders = null) {
-  return new Response(JSON.stringify(buildErrorBody(statusCode, message)), {
-    status: statusCode,
+  // A failed fetch reports status 0, which `new Response` rejects with a RangeError
+  // (turning a clean upstream error into a router crash). Clamp to a valid code.
+  const numericStatus = Number(statusCode);
+  const status = numericStatus >= 200 && numericStatus <= 599 ? numericStatus : 502;
+  return new Response(JSON.stringify(buildErrorBody(status, message)), {
+    status,
     headers: {
       "Content-Type": "application/json",
       "Access-Control-Allow-Origin": "*",
@@ -123,10 +127,12 @@ export function createErrorResult(statusCode, message, resetsAtMs, extraHeaders 
 export function unavailableResponse(statusCode, message, retryAfter, retryAfterHuman, extraHeaders = null) {
   const retryAfterSec = Math.max(Math.ceil((new Date(retryAfter).getTime() - Date.now()) / 1000), 1);
   const msg = `${message} (${retryAfterHuman})`;
+  const numericStatus = Number(statusCode);
+  const status = numericStatus >= 200 && numericStatus <= 599 ? numericStatus : 503;
   return new Response(
     JSON.stringify({ error: { message: msg } }),
     {
-      status: statusCode,
+      status,
       headers: {
         ...extraHeaders,
         "Content-Type": "application/json",

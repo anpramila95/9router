@@ -42,9 +42,12 @@ export async function GET(request) {
       const res = await fetch(url, { cache: "no-store" });
       data = await res.json();
       if (!res.ok || data.error) {
+        // A failed self-fetch can report status 0; `new Response` rejects anything
+        // outside 200-599, so fall back to 502 instead of crashing the route.
+        const status = res.status >= 200 && res.status <= 599 ? res.status : 502;
         return Response.json(
-          { error: { message: data.error || `Upstream ${res.status}`, type: "server_error" } },
-          { status: res.status, headers: { "Access-Control-Allow-Origin": "*" } },
+          { error: { message: data.error || `Upstream ${status}`, type: "server_error" } },
+          { status, headers: { "Access-Control-Allow-Origin": "*" } },
         );
       }
     }
