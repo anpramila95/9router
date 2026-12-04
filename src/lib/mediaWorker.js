@@ -691,7 +691,10 @@ function isPublicIp(ip) {
 async function pipelineUrl(raw, base) {
   const url = new URL(raw, base);
   if (!["http:", "https:"].includes(url.protocol) || url.username || url.password) throw new Error("Pipeline URL rejected");
-  const addresses = net.isIP(url.hostname) ? [{ address: url.hostname }] : await dns.lookup(url.hostname, { all: true });
+  const resolved = net.isIP(url.hostname) ? [{ address: url.hostname }] : await dns.lookup(url.hostname, { all: true });
+  // Cloudflare-fronted hosts usually publish AAAA records too; `isPublicIp` deliberately
+  // rejects IPv6, so pin one of the public IPv4 answers instead of failing the whole request.
+  const addresses = resolved.filter(({ address }) => net.isIPv4(address));
   if (!addresses.length || addresses.some(({ address }) => !isPublicIp(address))) throw new Error("Pipeline URL resolves to a non-public address");
   url._pipelineAddresses = addresses.map(({ address }) => address);
   return url;
@@ -726,7 +729,12 @@ export async function pipelineRequest(step, context, timeoutMs = 120000) {
     const body = (request.method || "POST").toUpperCase() === "GET" ? undefined : JSON.stringify(request.body || {});
     const transport = url.protocol === "https:" ? https : http;
     const result = await new Promise((resolve, reject) => {
-      const req = transport.request(url, { method: request.method || "POST", headers: request.headers || {}, signal: controller.signal, lookup: (_host, _opts, callback) => callback(null, url._pipelineAddresses[0], net.isIP(url._pipelineAddresses[0])) }, (res) => {
+      const req = transport.request(url, { method: request.method || "POST", headers: request.headers || {}, signal: controller.signal, lookup: (_host, options, callback) => {
+        // Node's happy-eyeballs resolver asks for `all: true` and expects an array;
+        // replying with a single address fails with ERR_INVALID_IP_ADDRESS.
+        if (options?.all) callback(null, url._pipelineAddresses.map((address) => ({ address, family: net.isIP(address) })));
+        else callback(null, url._pipelineAddresses[0], net.isIP(url._pipelineAddresses[0]));
+      } }, (res) => {
         if (res.statusCode >= 300 && res.statusCode < 400) { res.resume(); reject(new Error("Pipeline redirects rejected")); return; }
         const chunks = []; let size = 0;
         res.on("data", (chunk) => { size += chunk.length; if (size > PIPELINE_MAX_RESPONSE_BYTES) req.destroy(new Error("Pipeline response too large")); else chunks.push(chunk); });
@@ -737,11 +745,24 @@ export async function pipelineRequest(step, context, timeoutMs = 120000) {
       req.end();
     });
     let parsed; try { parsed = JSON.parse(result.text); } catch { parsed = result.text; }
-    if (result.status < 200 || result.status >= 300) throw new Error(`Pipeline request failed (HTTP ${result.status})`);
+    if (result.status < 200 || result.status >= 300) {
+      // Surface (a redacted, truncated) upstream message: "HTTP 400" alone is undebuggable.
+      const candidate = parsed && typeof parsed === "object" ? (parsed.detail ?? parsed.error?.message ?? parsed.message ?? parsed.error) : parsed;
+      let detail = typeof candidate === "string" ? candidate : candidate ? JSON.stringify(candidate) : "";
+      detail = detail.replace(/\s+/g, " ").trim().slice(0, 300);
+      for (const key of context.allowedEnv || []) {
+        const value = process.env[key];
+        if (value) detail = detail.split(value).join("***");
+      }
+      throw new Error(`Pipeline request failed (HTTP ${result.status})${detail ? `: ${detail}` : ""}`);
+    }
     assertPipelineResultSafe(parsed, [...context.allowedEnv]);
     return parsed;
   } catch (error) {
-    console.error(`[MediaWorker] Job ${context.jobId || "unknown"} pipeline request failed:`, controller.signal.aborted ? "timeout" : ["Gateway request failed", "Pipeline response too large", "Pipeline redirects rejected", "Invalid gateway request"].includes(error?.message) || /^Pipeline request failed \(HTTP \d+\)$/.test(error?.message || "") ? error.message : "request or response error");
+    const known = ["Gateway request failed", "Pipeline response too large", "Pipeline redirects rejected", "Invalid gateway request", "Pipeline URL rejected", "Pipeline URL resolves to a non-public address", "Pipeline template value unavailable"];
+    const message = error?.message || "";
+    const reason = controller.signal.aborted ? "timeout" : known.some((prefix) => message.startsWith(prefix)) || /^Pipeline request failed \(HTTP \d+\)/.test(message) ? message : (error?.code || message.slice(0, 160) || "request or response error");
+    console.error(`[MediaWorker] Job ${context.jobId || "unknown"} pipeline request failed:`, reason);
     throw new Error("Media pipeline request failed");
   } finally { clearTimeout(timeout); }
 }
@@ -762,7 +783,7 @@ async function processConfiguredPipeline(job, type) {
   const images = inputBody.images || [];
   const imageUrl = images[0]?.image_url || images[0] || inputBody.image_url || inputBody.image;
   const imageUrls = (Array.isArray(images) && images.length ? images : imageUrl ? [imageUrl] : []).map((image) => typeof image === "string" ? image : image?.image_url).filter(Boolean);
-  const context = { jobId: job.id, variables: pipeline.variables || {}, inputs: { prompt: inputBody.prompt, images, aspectRatio: inputBody.aspectRatio ?? "16:9", image_url: imageUrl, image_urls: imageUrls }, base_url: getGpt2ApiBaseUrl(), allowedEnv: new Set(envKeys), gatewayToken: job.payload?.token || "" };
+  const context = { jobId: job.id, variables: pipeline.variables || {}, inputs: { prompt: inputBody.prompt, images, aspectRatio: inputBody.aspectRatio ?? "16:9", image_url: imageUrl, image_urls: imageUrls, reference_images: imageUrls }, base_url: getGpt2ApiBaseUrl(), allowedEnv: new Set(envKeys), gatewayToken: job.payload?.token || "" };
   console.log(`[MediaWorker] Job ${job.id} selected ${type} pipeline "${pipeline.name || "unnamed"}" (${pipeline.steps.length} steps)`);
   for (const step of pipeline.steps) {
     if (!step || !["async_task", "request"].includes(step.type)) throw new Error("Invalid media pipeline step");

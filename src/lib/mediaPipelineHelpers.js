@@ -9,7 +9,7 @@ export function pipelineTemplate(value, context) {
       const [root, ...path] = whole[1].split(".");
       let current = root === "env" ? (context.allowedEnv.has(path[0]) ? process.env[path.shift()] : undefined) : context[root];
       for (const key of path) current = Object.hasOwn(current ?? {}, key) ? current[key] : undefined;
-      if (current === undefined || current === null) throw new Error("Pipeline template value unavailable");
+      if (current === undefined || current === null) throw new Error(`Pipeline template value unavailable: ${whole[1]}`);
       return current;
     }
     return value.replace(/\{\{([a-zA-Z0-9_-]+(?:\.[a-zA-Z0-9_-]+)*)\}\}/g, (token) => {
@@ -17,7 +17,7 @@ export function pipelineTemplate(value, context) {
       const root = path.shift();
       let current = root === "env" ? (context.allowedEnv.has(path[0]) ? process.env[path.shift()] : undefined) : context[root];
       for (const key of path) current = Object.hasOwn(current ?? {}, key) ? current[key] : undefined;
-      if (current === undefined || current === null) throw new Error("Pipeline template value unavailable");
+      if (current === undefined || current === null) throw new Error(`Pipeline template value unavailable: ${token.slice(2, -2)}`);
       return typeof current === "object" ? JSON.stringify(current) : String(current);
     });
   }
